@@ -12,6 +12,10 @@ version: "0.1.0"
 date-released: "2026-12-24"
 license: MIT
 repository-code: "https://github.com/N283T/zmap"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25595778"
+    description: "Zenodo archive of all releases; resolves to the latest one"
 keywords:
   - cryo-em
   - structural-biology
