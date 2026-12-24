@@ -1,0 +1,19 @@
+.{
+    .name = .zmap,
+    .version = "0.1.0",
+    .fingerprint = 0x492aec4ddb9cc682,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zbiokit_commons = .{
+            .url = "https://github.com/N283T/zbiokit-commons/archive/refs/tags/v0.11.2.tar.gz",
+            .hash = "zbiokit_commons-0.11.2-lQwT3pY-EwDpGKtjtERmpV0WIb6weGIWHl4aPE6nmcmx",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "scripts",
+        "README.md",
+    },
+}

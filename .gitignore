@@ -1,0 +1,16 @@
+zig-out/
+.zig-cache/
+zig-pkg/
+*.mrc
+*.map
+*.ccp4
+*.mrc.gz
+*.map.gz
+*.ccp4.gz
+*.cif
+*.cif.gz
+*.pdb
+*.pdb.gz
+__pycache__/
+*.pyc
+.DS_Store
