@@ -1,5 +1,7 @@
 # zmap
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25595778.svg)](https://doi.org/10.5281/zenodo.25595778)
+
 Pure-Zig (`0.17.1`) cryo-EM / electron density map-to-model validation and 6-DOF rigid-body fitting tool, built directly on [`zbiokit-commons`](https://github.com/N283T/zbiokit-commons) (`io/grid.zig`, `io/pdb.zig`, `io/cif_parser.zig`, `io/compress.zig`, `spatial.zig`, `simd.zig`, and `thread.zig`).
 
 ## Features
