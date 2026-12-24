@@ -27,7 +27,7 @@ from scipy.spatial import cKDTree
 
 ZMAP_BIN = Path(__file__).resolve().parent.parent / "zig-out" / "bin" / "zmap"
 CACHE_DIR = Path.home() / ".cache" / "zmap"
-PDB_MIRROR = Path("/Users/n283t/datasets/data/pdb/structures/divided/mmCIF")
+PDB_MIRROR = Path(os.environ.get("PDB_MMCIF_ROOT", "./pdb/mmCIF"))
 
 # ITC Vol. C Table 4.3.2.2 (Peng et al. 1996) 5-Gaussian electron scattering factors
 ELECTRON5 = {

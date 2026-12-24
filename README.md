@@ -74,7 +74,7 @@ uv run --python 3.12 --with numpy --with scipy --with mrcfile python3 scripts/ve
 
 ### Real Cryo-EM EMDB + PDB Results & Timings
 
-Models loaded directly from the local read-only PDB mirror (`/Users/n283t/datasets/data/pdb/structures/divided/mmCIF/`); maps cached in `~/.cache/zmap/`. All `zmap` timings are **end-to-end wall times including `.map.gz` and `.cif.gz` decompression**.
+Models loaded directly from a local PDB mmCIF mirror (`$PDB_MMCIF_ROOT`); maps cached in `~/.cache/zmap/`. All `zmap` timings are **end-to-end wall times including `.map.gz` and `.cif.gz` decompression**.
 
 | Entry | Res | Grid (voxels) | Voxel (Å) | Heavy atoms | `zmap info` | `zmap rscc` (`electron5`) | `zmap qscore` (32 pts) | Q-score oracle `max\|diff\|` (200 atoms) | Est. Python Q-score |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
