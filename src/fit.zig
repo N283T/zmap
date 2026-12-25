@@ -20,6 +20,13 @@ const Allocator = std.mem.Allocator;
 const map_mod = @import("map.zig");
 const model_mod = @import("model.zig");
 const rscc_mod = @import("rscc.zig");
+const cuda = @import("cuda.zig");
+
+pub const DevicePreference = enum {
+    auto,
+    cuda,
+    cpu,
+};
 
 pub const Options = struct {
     resolution: f64 = 3.0,
@@ -34,6 +41,7 @@ pub const Options = struct {
     cc_polish: bool = true,
     max_cc_points: usize = 4096,
     interp: map_mod.InterpMode = .trilinear,
+    device: DevicePreference = .auto,
 };
 
 pub const Result = struct {
@@ -46,6 +54,7 @@ pub const Result = struct {
     score_before: f64,
     score_after: f64,
     evals: usize,
+    backend: []const u8 = "cpu",
 };
 
 /// Convert an axis-angle rotation vector `r = (rx, ry, rz)` to a 3x3 proper rotation matrix (Rodrigues).
@@ -105,6 +114,22 @@ pub fn fitInPlace(
     // Characteristic lever arm so rotation coordinates scale naturally with translation (Å).
     const r_scale = @max(max_rad * 0.5, 1.0);
 
+    var cuda_dev: ?cuda.Device = null;
+    defer if (cuda_dev) |*d| d.deinit();
+    const want_cuda = switch (opts.device) {
+        .cpu => false,
+        .cuda => true,
+        .auto => cuda.enabled and ((opts.global_search and opts.global_samples >= 32) or (opts.cc_polish and n >= 256) or n >= 4096),
+    };
+    if (want_cuda) {
+        cuda_dev = cuda.Device.open() catch |err| switch (opts.device) {
+            .cuda => return err,
+            .auto => null,
+            .cpu => unreachable,
+        };
+    }
+    const backend_name: []const u8 = if (cuda_dev != null) "cuda" else "cpu";
+
     const score_before = evalMeanDensity(dm, pivot, rel, weights, w_sum, .{ 0, 0, 0, 0, 0, 0 }, opts.interp);
     var total_evals: usize = 1;
 
@@ -140,17 +165,39 @@ pub fn fitInPlace(
     if (opts.global_search and opts.global_samples > 0) {
         var prng = std.Random.DefaultPrng.init(opts.seed);
         const rng = prng.random();
-        for (0..opts.global_samples) |_| {
+        const cand_poses = try allocator.alloc([6]f64, opts.global_samples);
+        defer allocator.free(cand_poses);
+        for (cand_poses) |*cp| {
             const rv = randomAxisAngle(rng);
             const tv: [3]f64 = .{
                 (rng.float(f64) * 2.0 - 1.0) * opts.global_trans_radius,
                 (rng.float(f64) * 2.0 - 1.0) * opts.global_trans_radius,
                 (rng.float(f64) * 2.0 - 1.0) * opts.global_trans_radius,
             };
-            const p = [6]f64{ tv[0], tv[1], tv[2], rv[0], rv[1], rv[2] };
-            const s = evalMeanDensity(search_map, pivot, rel, weights, w_sum, p, .trilinear);
-            total_evals += 1;
-            try seeds.append(allocator, .{ .params = p, .score = s });
+            cp.* = .{ tv[0], tv[1], tv[2], rv[0], rv[1], rv[2] };
+        }
+
+        if (cuda_dev) |*dev| {
+            const scores = try allocator.alloc(f64, opts.global_samples);
+            defer allocator.free(scores);
+            var gpu_map = try dev.uploadMap(search_map);
+            defer gpu_map.deinit();
+            const rel_flat: []const f64 = @as([*]const f64, @ptrCast(rel.ptr))[0 .. n * 3];
+            const d_rel = try dev.uploadSlice(f64, rel_flat);
+            defer d_rel.deinit();
+            const d_weights = try dev.uploadSlice(f64, weights);
+            defer d_weights.deinit();
+            try dev.evalMeanDensityBatch(&gpu_map, d_rel, d_weights, n, pivot, w_sum, cand_poses, scores);
+            total_evals += opts.global_samples;
+            for (cand_poses, scores) |p, s| {
+                try seeds.append(allocator, .{ .params = p, .score = s });
+            }
+        } else {
+            for (cand_poses) |p| {
+                const s = evalMeanDensity(search_map, pivot, rel, weights, w_sum, p, .trilinear);
+                total_evals += 1;
+                try seeds.append(allocator, .{ .params = p, .score = s });
+            }
         }
         std.mem.sort(Candidate, seeds.items, {}, struct {
             fn gt(_: void, a: Candidate, b: Candidate) bool {
@@ -192,6 +239,8 @@ pub fn fitInPlace(
                 opts.max_cc_points,
                 opts.max_iter,
                 opts.interp,
+                if (cuda_dev) |*d| d else null,
+                opts.device == .cuda,
             );
             total_evals += pol.evals;
             rank = pol.cc;
@@ -224,6 +273,7 @@ pub fn fitInPlace(
         .score_before = score_before,
         .score_after = best_score,
         .evals = total_evals,
+        .backend = backend_name,
     };
 }
 
@@ -520,6 +570,8 @@ fn polishWithCorrelation(
     max_pts: usize,
     max_iter: usize,
     interp: map_mod.InterpMode,
+    cuda_dev: ?*const cuda.Device,
+    force_cuda: bool,
 ) PolishOut {
     const pts = mdl.positions(allocator) catch return .{ .evals = 0, .cc = -1.0 };
     defer allocator.free(pts);
@@ -623,6 +675,24 @@ fn polishWithCorrelation(
     const obs_rel = rel_pts.items;
     const cv = calc_vals.items;
     if (cv.len < 8) return .{ .evals = 0, .cc = -1.0 };
+
+    // Optional GPU staging for batch Pearson correlation evaluations (trilinear mode).
+    var gpu_map: ?cuda.GpuMap = null;
+    defer if (gpu_map) |gm| gm.deinit();
+    var gpu_rel: ?cuda.Buffer = null;
+    defer if (gpu_rel) |b| b.deinit();
+    var gpu_cv: ?cuda.Buffer = null;
+    defer if (gpu_cv) |b| b.deinit();
+    const use_gpu_corr = blk: {
+        const dev = cuda_dev orelse break :blk false;
+        if (interp != .trilinear) break :blk false;
+        if (!force_cuda and cv.len < 512) break :blk false;
+        gpu_map = dev.uploadMap(dm) catch break :blk false;
+        const rel_flat: []const f64 = @as([*]const f64, @ptrCast(obs_rel.ptr))[0 .. obs_rel.len * 3];
+        gpu_rel = dev.uploadSlice(f64, rel_flat) catch break :blk false;
+        gpu_cv = dev.uploadSlice(f64, cv) catch break :blk false;
+        break :blk true;
+    };
 
     const evalCorr = struct {
         fn f(map: *const map_mod.DensityMap, piv: [3]f64, rel_k: []const [3]f64, c_k: []const f64, params: [6]f64, ip: map_mod.InterpMode) f64 {
@@ -730,18 +800,52 @@ fn polishWithCorrelation(
 
         var step: f64 = 0.25 / dir_norm;
         var accepted = false;
-        for (0..18) |_| {
-            const cand_r = composeRotVec(.{ step * dr[0], step * dr[1], step * dr[2] }, .{ p[3], p[4], p[5] });
-            const cand = [6]f64{ p[0] + step * dt[0], p[1] + step * dt[1], p[2] + step * dt[2], cand_r[0], cand_r[1], cand_r[2] };
-            const val = evalCorr(dm, pivot, obs_rel, cv, cand, .trilinear);
-            evals += 1;
-            if (val > cur_cc + 1e-9) {
-                p.* = cand;
-                cur_cc = val;
-                accepted = true;
-                break;
+        if (use_gpu_corr) {
+            const dev = cuda_dev.?;
+            var batch_poses: [18][6]f64 = undefined;
+            var batch_vals: [18]f64 = undefined;
+            var s_cur = step;
+            for (0..18) |k| {
+                const cand_r = composeRotVec(.{ s_cur * dr[0], s_cur * dr[1], s_cur * dr[2] }, .{ p[3], p[4], p[5] });
+                batch_poses[k] = .{ p[0] + s_cur * dt[0], p[1] + s_cur * dt[1], p[2] + s_cur * dt[2], cand_r[0], cand_r[1], cand_r[2] };
+                s_cur *= 0.5;
             }
-            step *= 0.5;
+            if (dev.evalCorrBatch(&gpu_map.?, gpu_rel.?, gpu_cv.?, cv.len, pivot, &batch_poses, &batch_vals)) {
+                for (0..18) |k| {
+                    evals += 1;
+                    if (batch_vals[k] > cur_cc + 1e-9) {
+                        p.* = batch_poses[k];
+                        cur_cc = batch_vals[k];
+                        accepted = true;
+                        break;
+                    }
+                }
+            } else |_| {
+                for (0..18) |k| {
+                    const val = evalCorr(dm, pivot, obs_rel, cv, batch_poses[k], .trilinear);
+                    evals += 1;
+                    if (val > cur_cc + 1e-9) {
+                        p.* = batch_poses[k];
+                        cur_cc = val;
+                        accepted = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (0..18) |_| {
+                const cand_r = composeRotVec(.{ step * dr[0], step * dr[1], step * dr[2] }, .{ p[3], p[4], p[5] });
+                const cand = [6]f64{ p[0] + step * dt[0], p[1] + step * dt[1], p[2] + step * dt[2], cand_r[0], cand_r[1], cand_r[2] };
+                const val = evalCorr(dm, pivot, obs_rel, cv, cand, .trilinear);
+                evals += 1;
+                if (val > cur_cc + 1e-9) {
+                    p.* = cand;
+                    cur_cc = val;
+                    accepted = true;
+                    break;
+                }
+                step *= 0.5;
+            }
         }
         if (!accepted) break;
     }
@@ -752,13 +856,25 @@ fn polishWithCorrelation(
     var simplex: [D + 1][D]f64 = undefined;
     var vals: [D + 1]f64 = undefined;
     simplex[0] = p.*;
-    vals[0] = evalCorr(dm, pivot, obs_rel, cv, simplex[0], interp);
-    evals += 1;
     for (0..D) |i| {
         simplex[i + 1] = p.*;
         simplex[i + 1][i] += init_step[i];
-        vals[i + 1] = evalCorr(dm, pivot, obs_rel, cv, simplex[i + 1], interp);
-        evals += 1;
+    }
+    if (use_gpu_corr) {
+        const dev = cuda_dev.?;
+        if (dev.evalCorrBatch(&gpu_map.?, gpu_rel.?, gpu_cv.?, cv.len, pivot, &simplex, &vals)) {
+            evals += D + 1;
+        } else |_| {
+            for (0..D + 1) |i| {
+                vals[i] = evalCorr(dm, pivot, obs_rel, cv, simplex[i], interp);
+                evals += 1;
+            }
+        }
+    } else {
+        for (0..D + 1) |i| {
+            vals[i] = evalCorr(dm, pivot, obs_rel, cv, simplex[i], interp);
+            evals += 1;
+        }
     }
     for (0..200) |_| {
         for (0..D + 1) |i| {
@@ -859,6 +975,75 @@ test "rigid-body fit recovers 3 A + 25 deg perturbation to < 0.05 A RMSD" {
 
     var sq_sum: f64 = 0.0;
     for (ref.atoms, perturbed.atoms) |ra, pa| {
+        const dx = ra.pos[0] - pa.pos[0];
+        const dy = ra.pos[1] - pa.pos[1];
+        const dz = ra.pos[2] - pa.pos[2];
+        sq_sum += dx * dx + dy * dy + dz * dz;
+    }
+    const rmsd = @sqrt(sq_sum / @as(f64, @floatFromInt(ref.atoms.len)));
+    try std.testing.expect(rmsd < 0.05);
+}
+
+test "CUDA global rigid-body fit matches CPU reference" {
+    if (comptime !cuda.enabled) return error.SkipZigTest;
+    if (!cuda.Device.isAvailable()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const sample =
+        \\ATOM      1  N   ALA A   1      14.000  15.000  15.000  1.00 20.00           N
+        \\ATOM      2  CA  ALA A   1      15.450  15.000  15.000  1.00 20.00           C
+        \\ATOM      3  C   ALA A   1      16.100  16.300  15.000  1.00 20.00           C
+        \\ATOM      4  O   ALA A   1      15.500  17.400  15.000  1.00 20.00           O
+        \\ATOM      5  CB  ALA A   1      15.900  14.200  16.200  1.00 20.00           C
+        \\ATOM      6  N   GLY A   2      17.400  16.200  14.900  1.00 20.00           N
+        \\ATOM      7  CA  GLY A   2      18.200  17.400  14.800  1.00 20.00           C
+        \\ATOM      8  C   GLY A   2      19.600  17.100  14.400  1.00 20.00           C
+        \\ATOM      9  O   GLY A   2      19.900  16.100  13.800  1.00 20.00           O
+        \\ATOM     10  N   VAL A   3      20.500  18.000  14.700  1.00 20.00           N
+        \\ATOM     11  CA  VAL A   3      21.900  17.800  14.400  1.00 20.00           C
+        \\ATOM     12  C   VAL A   3      22.600  19.100  14.000  1.00 20.00           C
+        \\
+    ;
+    var ref = try model_mod.parseSlice(alloc, sample, false, .{});
+    defer ref.deinit();
+    var mdl_cpu = try model_mod.parseSlice(alloc, sample, false, .{});
+    defer mdl_cpu.deinit();
+    var mdl_gpu = try model_mod.parseSlice(alloc, sample, false, .{});
+    defer mdl_gpu.deinit();
+
+    var tmpl = try map_mod.DensityMap.initEmpty(alloc, 60, 60, 60, .{ 0.6, 0.6, 0.6 }, .{ 0, 0, 0 });
+    defer tmpl.deinit();
+    var synth = try rscc_mod.synthesizeDensity(alloc, &tmpl, &ref, .{ .resolution = 3.0, .threads = 2 });
+    defer synth.deinit();
+
+    const axis = [3]f64{ 0.577350269, 0.577350269, 0.577350269 };
+    const ang = 25.0 * std.math.pi / 180.0;
+    const t_pert = [3]f64{ 2.0, -1.8, 1.3266 };
+    const r_pert = rodrigues(.{ axis[0] * ang, axis[1] * ang, axis[2] * ang });
+    mdl_cpu.transformInPlace(mdl_cpu.centroid(), r_pert, t_pert);
+    mdl_gpu.transformInPlace(mdl_gpu.centroid(), r_pert, t_pert);
+
+    const res_cpu = try fitInPlace(alloc, &synth, &mdl_cpu, .{
+        .global_search = true,
+        .global_samples = 128,
+        .global_top_k = 2,
+        .device = .cpu,
+    });
+    const res_gpu = try fitInPlace(alloc, &synth, &mdl_gpu, .{
+        .global_search = true,
+        .global_samples = 128,
+        .global_top_k = 2,
+        .device = .cuda,
+    });
+
+    try std.testing.expectEqualStrings("cpu", res_cpu.backend);
+    try std.testing.expectEqualStrings("cuda", res_gpu.backend);
+    try std.testing.expectApproxEqAbs(res_cpu.score_after, res_gpu.score_after, 1e-6);
+    try std.testing.expectApproxEqAbs(res_cpu.shift_angstrom, res_gpu.shift_angstrom, 1e-3);
+    try std.testing.expectApproxEqAbs(res_cpu.rotation_deg, res_gpu.rotation_deg, 1e-2);
+
+    var sq_sum: f64 = 0.0;
+    for (ref.atoms, mdl_gpu.atoms) |ra, pa| {
         const dx = ra.pos[0] - pa.pos[0];
         const dy = ra.pos[1] - pa.pos[1];
         const dz = ra.pos[2] - pa.pos[2];

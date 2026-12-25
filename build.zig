@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
             .{ .name = "zbiokit_commons", .module = commons_mod },
         },
@@ -27,6 +28,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
             .{ .name = "zmap", .module = lib_mod },
             .{ .name = "build_options", .module = options.createModule() },

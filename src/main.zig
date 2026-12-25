@@ -54,6 +54,7 @@ const usage_text =
     \\      --trans-radius R      Global translation radius in Angstrom (default: 4.0)
     \\      --no-multiscale       Disable coarse-to-fine Gaussian pyramid
     \\      --interp MODE         trilinear (default) | cubic
+    \\      --device MODE         Compute backend: auto (default) | cuda | cpu
     \\      --no-qscore           Skip before/after Q-score evaluation
     \\
 ;
@@ -95,6 +96,13 @@ fn parseScattering(s: []const u8) zmap.scattering.ScatteringModel {
     if (std.ascii.eqlIgnoreCase(s, "single") or std.ascii.eqlIgnoreCase(s, "gaussian")) return .single;
     if (std.ascii.eqlIgnoreCase(s, "electron5") or std.ascii.eqlIgnoreCase(s, "peng")) return .electron5;
     fail("unknown --scattering: {s} (expected single|electron5)", .{s});
+}
+
+fn parseDevicePreference(s: []const u8) zmap.fit.DevicePreference {
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "cuda") or std.ascii.eqlIgnoreCase(s, "gpu")) return .cuda;
+    if (std.ascii.eqlIgnoreCase(s, "cpu")) return .cpu;
+    fail("unknown --device: {s} (expected auto|cuda|cpu)", .{s});
 }
 
 fn writeStdout(io: std.Io, bytes: []const u8) !void {
@@ -601,6 +609,8 @@ fn cmdFit(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !void 
             fit_opts.multiscale = false;
         } else if (std.mem.eql(u8, a, "--interp")) {
             fit_opts.interp = parseInterpMode(nextArg(args, &i, a));
+        } else if (std.mem.eql(u8, a, "--device")) {
+            fit_opts.device = parseDevicePreference(nextArg(args, &i, a));
         } else if (std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "-t")) {
             threads = parseUsizeArg(a, nextArg(args, &i, a));
         } else if (std.mem.eql(u8, a, "--origin-mode")) {
@@ -647,7 +657,10 @@ fn cmdFit(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !void 
         q_before_val = qb.mean_q;
     }
 
-    const fit_res = try zmap.fit.fitInPlace(alloc, &dm, &mdl, fit_opts);
+    const fit_res = zmap.fit.fitInPlace(alloc, &dm, &mdl, fit_opts) catch |err| switch (err) {
+        error.CudaUnavailable => fail("CUDA device requested (--device cuda) but unavailable", .{}),
+        else => return err,
+    };
 
     var rscc_after = try zmap.rscc.compute(alloc, &dm, &mdl, .{ .resolution = eval_res, .threads = threads });
     defer rscc_after.deinit();
@@ -669,8 +682,8 @@ fn cmdFit(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !void 
 
     if (json_out) {
         try w.writeAll("{");
-        try w.print("\"n_atoms\":{d},\"global\":{s},\"evals\":{d},", .{
-            mdl.atoms.len, if (fit_opts.global_search) "true" else "false", fit_res.evals,
+        try w.print("\"n_atoms\":{d},\"global\":{s},\"device\":\"{s}\",\"evals\":{d},", .{
+            mdl.atoms.len, if (fit_opts.global_search) "true" else "false", fit_res.backend, fit_res.evals,
         });
         try w.print("\"translation\":[{d:.6},{d:.6},{d:.6}],", .{ fit_res.translation[0], fit_res.translation[1], fit_res.translation[2] });
         try w.print("\"rot_vec\":[{d:.6},{d:.6},{d:.6}],", .{ fit_res.rot_vec[0], fit_res.rot_vec[1], fit_res.rot_vec[2] });
@@ -686,8 +699,8 @@ fn cmdFit(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !void 
         try jsonFloat(w, q_after_val);
         try w.writeAll("}\n");
     } else {
-        try w.print("Rigid-Body Fit ({d} atoms, {d} evals, global={s})\n", .{
-            mdl.atoms.len, fit_res.evals, if (fit_opts.global_search) "true" else "false",
+        try w.print("Rigid-Body Fit ({d} atoms, {d} evals, global={s}, device={s})\n", .{
+            mdl.atoms.len, fit_res.evals, if (fit_opts.global_search) "true" else "false", fit_res.backend,
         });
         try w.print("  Translation:   ({d:.4}, {d:.4}, {d:.4}) A  (|T| = {d:.4} A)\n", .{
             fit_res.translation[0], fit_res.translation[1], fit_res.translation[2], fit_res.shift_angstrom,

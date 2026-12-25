@@ -9,6 +9,7 @@ pub const scattering = @import("scattering.zig");
 pub const rscc = @import("rscc.zig");
 pub const qscore = @import("qscore.zig");
 pub const fit = @import("fit.zig");
+pub const cuda = @import("cuda.zig");
 
 test {
     _ = map;
@@ -17,4 +18,5 @@ test {
     _ = rscc;
     _ = qscore;
     _ = fit;
+    _ = cuda;
 }
